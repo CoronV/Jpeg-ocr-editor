@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>OCR Image Editor</title>
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- React & ReactDOM -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    
+    <!-- Babel for JSX -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <!-- Tesseract.js (OCR) -->
+    <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+    
+    <!-- html2canvas (Download) -->
+    <script src="https://html2canvas.hertzen.com/dist/html2canvas.min.js"></script>
+
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+
+    <style>
+        body { font-family: 'Inter', sans-serif; background-color: #f3f4f6; }
+        .editor-container { position: relative; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1); }
+        .overlay-input {
+            position: absolute;
+            border: 1px solid transparent;
+            background: rgba(255, 255, 255, 0.9);
+            color: black;
+            padding: 0;
+            margin: 0;
+            resize: none;
+            outline: none;
+            overflow: hidden;
+            white-space: nowrap;
+            line-height: 1;
+            transition: all 0.2s;
+        }
+        .overlay-input:focus {
+            border: 1px solid #3b82f6;
+            background: #ffffff;
+            z-index: 50;
+        }
+        .overlay-input:hover {
+            border: 1px dashed #9ca3af;
+        }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        const App = () => {
+            const [image, setImage] = useState(null);
+            const [ocrData, setOcrData] = useState([]);
+            const [status, setStatus] = useState("idle"); // idle, processing, success, error
+            const [progress, setProgress] = useState(0);
+            const [statusMessage, setStatusMessage] = useState("");
+            const [showOriginal, setShowOriginal] = useState(false);
+            const imageRef = useRef(null);
+            const containerRef = useRef(null);
+
+            useEffect(() => {
+                lucide.createIcons();
+            }, [status, image]);
+
+            // 画像アップロード処理
+            const handleImageUpload = (e) => {
+                const file = e.target.files[0];
+                if (file) {
+                    processFile(file);
+                }
+            };
+
+            // ペースト処理
+            const handlePaste = (e) => {
+                const items = e.clipboardData.items;
+                for (let i = 0; i < items.length; i++) {
+                    if (items[i].type.indexOf("image") !== -1) {
+                        const file = items[i].getAsFile();
+                        processFile(file);
+                        break;
+                    }
+                }
+            };
+
+            const processFile = (file) => {
+                const reader = new FileReader();
+                reader.onload = (event) => {
+                    setImage(event.target.result);
+                    setOcrData([]);
+                    setStatus("idle");
+                };
+                reader.readAsDataURL(file);
+            };
+
+            // OCR実行
+            const runOCR = async () => {
+                if (!image) return;
+
+                setStatus("processing");
+                setStatusMessage("OCRエンジンを初期化中...");
+                setProgress(0);
+
+                try {
+                    const worker = await Tesseract.createWorker('jpn+eng', 1, {
+                        logger: m => {
+                            if (m.status === 'recognizing text') {
+                                setProgress(parseInt(m.progress * 100));
+                                setStatusMessage(`文字認識中... ${parseInt(m.progress * 100)}%`);
+                            }
+                        }
+                    });
+
+                    setStatusMessage("テキスト解析中...");
+                    const { data } = await worker.recognize(image);
+                    
+                    // 単語/行ごとにデータを整形
+                    // ここでは「行(lines)」ではなく「単語(words)」単位または「行(lines)」単位で取得可能
+                    // 編集しやすさを考慮し、linesを使用
+                    const formattedData = data.lines.map((line, index) => ({
+                        id: index,
+                        text: line.text.replace(/\n/g, ''),
+                        bbox: line.bbox, // {x0, y0, x1, y1}
+                        fontSize: line.bbox.y1 - line.bbox.y0 // 高さからフォントサイズを推定
+                    }));
+
+                    setOcrData(formattedData);
+                    setStatus("success");
+                    await worker.terminate();
+
+                } catch (error) {
+                    console.error(error);
+                    setStatus("error");
+                    setStatusMessage("OCR処理に失敗しました。");
+                }
+            };
+
+            // テキスト変更ハンドラ
+            const handleTextChange = (id, newText) => {
+                setOcrData(prev => prev.map(item => 
+                    item.id === id ? { ...item, text: newText } : item
+                ));
+            };
+
+            // ダウンロード処理
+            const handleDownload = async () => {
+                if (!containerRef.current) return;
+                
+                // 枠線を一時的に消すためのフラグ等はCSSで制御可能だが、html2canvasはそのまま見た目をキャプチャする
+                // フォーカスを外す
+                if (document.activeElement) document.activeElement.blur();
+
+                try {
+                    setStatusMessage("画像を生成中...");
+                    const canvas = await html2canvas(containerRef.current, {
+                        useCORS: true,
+                        scale: 2, // 高解像度で保存
+                        backgroundColor: null
+                    });
+                    
+                    const link = document.createElement('a');
+                    link.download = 'ocr-edited-image.png';
+                    link.href = canvas.toDataURL('image/png');
+                    link.click();
+                    setStatusMessage("");
+                } catch (error) {
+                    console.error("Download failed", error);
+                    alert("ダウンロードに失敗しました。");
+                }
+            };
+
+            const resetAll = () => {
+                setImage(null);
+                setOcrData([]);
+                setStatus("idle");
+                setProgress(0);
+            };
+
+            return (
+                <div className="min-h-screen flex flex-col items-center p-4 sm:p-8" onPaste={handlePaste}>
+                    <header className="w-full max-w-5xl mb-8 flex justify-between items-center">
+                        <h1 className="text-2xl font-bold text-gray-800 flex items-center gap-2">
+                            <i data-lucide="scan-text"></i> OCR Image Editor
+                        </h1>
+                        <div className="text-sm text-gray-500 hidden sm:block">
+                            画像を貼り付け(Ctrl+V) または アップロード
+                        </div>
+                    </header>
+
+                    <main className="w-full max-w-5xl bg-white rounded-xl shadow-lg p-6 min-h-[500px] flex flex-col">
+                        
+                        {/* ツールバー */}
+                        <div className="flex flex-wrap gap-4 mb-6 border-b pb-4 items-center justify-between">
+                            <div className="flex gap-2">
+                                <label className="cursor-pointer bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg flex items-center gap-2 transition">
+                                    <i data-lucide="upload"></i> 画像を選択
+                                    <input type="file" accept="image/*" onChange={handleImageUpload} className="hidden" />
+                                </label>
+                                {image && status === "idle" && (
+                                    <button onClick={runOCR} className="bg-green-600 hover:bg-green-700 text-white px-4 py-2 rounded-lg flex items-center gap-2 transition">
+                                        <i data-lucide="play"></i> 解析開始
+                                    </button>
+                                )}
+                                {status === "success" && (
+                                    <button onClick={handleDownload} className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-lg flex items-center gap-2 transition">
+                                        <i data-lucide="download"></i> 画像保存
+                                    </button>
+                                )}
+                            </div>
+
+                            {status === "success" && (
+                                <div className="flex items-center gap-2">
+                                    <label className="flex items-center gap-2 cursor-pointer text-sm select-none">
+                                        <input type="checkbox" checked={showOriginal} onChange={(e) => setShowOriginal(e.target.checked)} className="rounded text-blue-600" />
+                                        <span>原文と比較（編集ボックスを半透明化）</span>
+                                    </label>
+                                </div>
+                            )}
+
+                            {image && (
+                                <button onClick={resetAll} className="text-red-500 hover:text-red-700 px-3 py-1 text-sm underline">
+                                    リセット
+                                </button>
+                            )}
+                        </div>
+
+                        {/* メインエリア */}
+                        <div className="flex-1 flex justify-center items-start bg-gray-50 rounded-lg border-2 border-dashed border-gray-300 relative overflow-auto">
+                            
+                            {/* 初期状態・ドラッグドロップエリア */}
+                            {!image && (
+                                <div className="absolute inset-0 flex flex-col items-center justify-center text-gray-400 pointer-events-none">
+                                    <i data-lucide="image-plus" className="w-16 h-16 mb-4 opacity-50"></i>
+                                    <p className="text-lg">ここに画像をドラッグ＆ドロップ</p>
+                                    <p className="text-sm">または Ctrl+V で貼り付け</p>
+                                </div>
+                            )}
+
+                            {/* ローディング表示 */}
+                            {status === "processing" && (
+                                <div className="absolute inset-0 z-50 bg-white/80 flex flex-col items-center justify-center backdrop-blur-sm">
+                                    <div className="w-64 bg-gray-200 rounded-full h-2.5 mb-4">
+                                        <div className="bg-blue-600 h-2.5 rounded-full" style={{width: `${progress}%`}}></div>
+                                    </div>
+                                    <p className="text-blue-800 font-semibold animate-pulse">{statusMessage}</p>
+                                </div>
+                            )}
+
+                            {/* 画像＆エディタエリア */}
+                            {image && (
+                                <div className="relative inline-block shadow-lg" ref={containerRef}>
+                                    <img 
+                                        ref={imageRef}
+                                        src={image} 
+                                        alt="Uploaded" 
+                                        className="max-w-full h-auto block select-none"
+                                        style={{ maxHeight: '70vh' }}
+                                    />
+                                    
+                                    {/* OCR結果のオーバーレイ */}
+                                    {status === "success" && ocrData.map((item) => {
+                                        // 座標計算
+                                        const width = item.bbox.x1 - item.bbox.x0;
+                                        const height = item.bbox.y1 - item.bbox.y0;
+                                        
+                                        // スタイル計算
+                                        const style = {
+                                            left: `${item.bbox.x0}px`,
+                                            top: `${item.bbox.y0}px`,
+                                            width: `${width}px`,
+                                            height: `${height}px`,
+                                            fontSize: `${height * 0.8}px`, // 高さに合わせてフォントサイズ調整
+                                            opacity: showOriginal ? 0.5 : 1,
+                                            // 元の文字を隠すために背景色をつける
+                                            backgroundColor: showOriginal ? 'rgba(255, 255, 0, 0.3)' : '#ffffff' 
+                                        };
+
+                                        return (
+                                            <input
+                                                key={item.id}
+                                                type="text"
+                                                value={item.text}
+                                                onChange={(e) => handleTextChange(item.id, e.target.value)}
+                                                className="overlay-input font-sans font-medium"
+                                                style={style}
+                                            />
+                                        );
+                                    })}
+                                </div>
+                            )}
+                        </div>
+
+                        {/* 使い方のヒント */}
+                        <div className="mt-4 text-xs text-gray-500">
+                            <h3 className="font-bold mb-1">使い方:</h3>
+                            <ul className="list-disc pl-4 space-y-1">
+                                <li>日本語と英語のテキストに対応しています。</li>
+                                <li>画像をアップロード後、「解析開始」を押してください。</li>
+                                <li>解析されたテキストは画像の上に白いボックスとして表示されます。クリックして編集できます。</li>
+                                <li>編集後、「画像保存」で編集内容を反映した画像をダウンロードできます。</li>
+                                <li><strong>注意:</strong> フォントの種類（明朝体やゴシック体など）は完全に自動判別されません。標準的なフォントで置き換わります。</li>
+                            </ul>
+                        </div>
+
+                    </main>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
